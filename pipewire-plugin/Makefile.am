@@ -14,4 +14,6 @@ install-data-hook:
 	mkdir -p $(DESTDIR)/usr/share/pipewire/pipewire.conf.d/
 	mkdir -p $(DESTDIR)/usr/share/wireplumber/wireplumber.conf.d/
 	$(INSTALL_DATA) $(srcdir)/pw-pal-plugin.conf $(DESTDIR)/usr/share/pipewire/pipewire.conf.d/
+	$(INSTALL_DATA) $(srcdir)/deep-buffer-combine-stream.conf $(DESTDIR)/usr/share/pipewire/pipewire.conf.d/
+	$(INSTALL_DATA) $(srcdir)/low-latency-combine-stream.conf $(DESTDIR)/usr/share/pipewire/pipewire.conf.d/
 	$(INSTALL_DATA) $(srcdir)/60-disable-alsa.conf $(DESTDIR)/usr/share/wireplumber/wireplumber.conf.d/
