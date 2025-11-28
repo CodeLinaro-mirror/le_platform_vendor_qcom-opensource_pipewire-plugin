@@ -13,7 +13,10 @@ libpipewire_module_pal_la_LIBADD   = -ltinyalsa -ldl -lexpat -lpal -lagm
 install-data-hook:
 	mkdir -p $(DESTDIR)/usr/share/pipewire/pipewire.conf.d/
 	mkdir -p $(DESTDIR)/usr/share/wireplumber/wireplumber.conf.d/
+	mkdir -p $(DESTDIR)/usr/share/wireplumber/scripts/
 	$(INSTALL_DATA) $(srcdir)/pw-pal-plugin.conf $(DESTDIR)/usr/share/pipewire/pipewire.conf.d/
+	$(INSTALL_DATA) $(srcdir)/90-device-detection.conf  $(DESTDIR)/usr/share/wireplumber/wireplumber.conf.d/
+	$(INSTALL_DATA) $(srcdir)/90-device-detection.lua  $(DESTDIR)/usr/share/wireplumber/scripts/
 	$(INSTALL_DATA) $(srcdir)/deep-buffer-combine-stream.conf $(DESTDIR)/usr/share/pipewire/pipewire.conf.d/
 	$(INSTALL_DATA) $(srcdir)/low-latency-combine-stream.conf $(DESTDIR)/usr/share/pipewire/pipewire.conf.d/
 	$(INSTALL_DATA) $(srcdir)/60-disable-alsa.conf $(DESTDIR)/usr/share/wireplumber/wireplumber.conf.d/
