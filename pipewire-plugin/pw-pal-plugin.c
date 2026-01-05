@@ -46,7 +46,7 @@ PW_LOG_TOPIC_STATIC(log_topic, "log:" LOG_TAG);
 #define PW_DEFAULT_SAMPLE_CHANNELS 2
 #define PW_DEFAULT_SAMPLE_POSITION "[ FL FR ]"
 #define PW_DEFAULT_BUFFER_DURATION_MS 25
-#define PW_LOW_LATENCY_BUFFER_DURATION_MS 5
+#define PW_LOW_LATENCY_BUFFER_DURATION_MS 8
 #define PW_DEEP_BUFFER_BUFFER_DURATION_MS 20
 #define MAX_NAME_LENGTH 20
 #define DEV_INPUT_DIR "/dev/input"
@@ -535,6 +535,54 @@ static size_t pw_stream_get_buffer_size(struct pw_userdata *udata, struct pal_me
 
         return (length/udata->frame_size) * udata->frame_size;
 }
+
+/* Choose buffer count per stream type with fixed defaults.
+ * Defaults:
+ *  - LL Playback: 6 a bit more headroom due to tighter periods
+ *  - DB Playback: 4
+ *  - Other Playback 4
+ *  - Capture/Source 2
+ */
+static uint32_t pw_stream_get_buffer_count(struct pw_userdata *udata,
+                                           const struct pal_media_config *spec,
+                                           pal_stream_type_t type,
+                                           bool is_playback)
+{
+    /* Fixed defaults */
+    const uint32_t LL_PLAYBACK_COUNT  = 6;
+    const uint32_t DB_PLAYBACK_COUNT  = 4;
+    const uint32_t DEF_PLAYBACK_COUNT = 4;
+    const uint32_t SRC_CAPTURE_COUNT  = 2;
+
+    uint32_t count;
+
+    if (is_playback) {
+        switch (type) {
+        case PAL_STREAM_LOW_LATENCY:
+            count = LL_PLAYBACK_COUNT;
+            break;
+        case PAL_STREAM_DEEP_BUFFER:
+            count = DB_PLAYBACK_COUNT;
+            break;
+        default:
+            count = DEF_PLAYBACK_COUNT;
+            break;
+        }
+    } else {
+        count = SRC_CAPTURE_COUNT;
+    }
+
+    /* Clamp to safe bounds */
+    if (count < 2) count = 2;
+    if (count > 64) count = 64;
+
+    pw_log_info("pw-pal-plugin: select buf_count=%u (is_playback=%d type=%d rate=%u ch=%u bw=%u)",
+                count, is_playback ? 1 : 0, (int)type,
+                is_playback ? spec->sample_rate : spec->sample_rate,
+                is_playback ? spec->ch_info.channels : spec->ch_info.channels,
+                               is_playback ? spec->bit_width : spec->bit_width);
+    return count;
+}
 static void pw_pal_fill_stream_info(struct pw_userdata *udata)
 {
     udata->stream_attributes = calloc(1, sizeof(struct pal_stream_attributes));
@@ -550,7 +598,7 @@ static void pw_pal_fill_stream_info(struct pw_userdata *udata)
         udata->stream_attributes->out_media_config.bit_width = 16;
         udata->stream_attributes->out_media_config.ch_info.ch_map[0] = PAL_CHMAP_CHANNEL_FL;
         udata->stream_attributes->out_media_config.ch_info.ch_map[1] = PAL_CHMAP_CHANNEL_FR;
-        udata->sink_buf_count = 4;
+        udata->sink_buf_count = pw_stream_get_buffer_count(udata,&udata->stream_attributes->out_media_config,udata->stream_type,true);
         if(!(udata->is_offload)) {
             udata->stream_attributes->out_media_config.sample_rate = udata->info.rate;
             switch (udata->stream_attributes->out_media_config.bit_width) {
@@ -594,7 +642,7 @@ static void pw_pal_fill_stream_info(struct pw_userdata *udata)
         udata->stream_attributes->in_media_config.ch_info.ch_map[0] = PAL_CHMAP_CHANNEL_FL;
         udata->stream_attributes->in_media_config.ch_info.ch_map[1] = PAL_CHMAP_CHANNEL_FR;
         udata->source_buf_size = 4096;
-        udata->source_buf_count = 2;
+        udata->source_buf_count = pw_stream_get_buffer_count(udata,&udata->stream_attributes->in_media_config,udata->stream_type,false);
     }
 
     udata->pal_device = calloc(1, sizeof(struct pal_device));
