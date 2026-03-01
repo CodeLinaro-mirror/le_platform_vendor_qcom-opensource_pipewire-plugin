@@ -45,6 +45,9 @@ PW_LOG_TOPIC_STATIC(log_topic, "log:" LOG_TAG);
 #define PW_DEFAULT_SAMPLE_RATE 48000
 #define PW_DEFAULT_SAMPLE_CHANNELS 2
 #define PW_DEFAULT_SAMPLE_POSITION "[ FL FR ]"
+#define PW_DEFAULT_BUFFER_DURATION_MS 25
+#define PW_LOW_LATENCY_BUFFER_DURATION_MS 8
+#define PW_DEEP_BUFFER_BUFFER_DURATION_MS 20
 #define MAX_NAME_LENGTH 20
 #define DEV_INPUT_DIR "/dev/input"
 #define FILE_PREFIX "event"
@@ -77,7 +80,13 @@ struct pw_userdata {
     bool isplayback;
     pal_stream_type_t stream_type;
     pal_device_id_t pal_device_id;
+    bool is_offload;
+    size_t source_buf_size;
+    size_t source_buf_count;
+    size_t sink_buf_size;
+    size_t sink_buf_count;
 
+    struct spa_source *jack_src;
     int jack_fd;
     char jack_name[MAX_NAME_LENGTH];
 };
@@ -151,13 +160,13 @@ static void pw_pal_stream_start(struct pw_userdata *udata)
     if (udata->isplayback) {
         in_buf_cfg.buf_size = 0;
         in_buf_cfg.buf_count = 0;
-        out_buf_cfg.buf_size = 1024;
-        out_buf_cfg.buf_count = 4;
+        out_buf_cfg.buf_size = udata->sink_buf_size;
+        out_buf_cfg.buf_count = udata->sink_buf_count;
     } else {
         out_buf_cfg.buf_size = 0;
         out_buf_cfg.buf_count = 0;
-        in_buf_cfg.buf_size = 512;
-        in_buf_cfg.buf_count = 8;
+        in_buf_cfg.buf_size = udata->source_buf_size;
+        in_buf_cfg.buf_count = udata->source_buf_count;
     }
 
     rc = pal_stream_set_buffer_size(udata->stream_handle, &in_buf_cfg, &out_buf_cfg);
@@ -266,11 +275,12 @@ static void pw_pal_change_stream_param(void *data, uint32_t id, const struct spa
         return;
     if (spa_format_parse(param, &udata->format.media_type, &udata->format.media_subtype) < 0)
         return;
-    if (udata->format.media_type != SPA_MEDIA_TYPE_audio ||
-            udata->format.media_subtype != SPA_MEDIA_SUBTYPE_raw)
-            return;
-    spa_format_audio_raw_parse(param, &udata->format.info.raw);
-
+    if (udata->format.media_type == SPA_MEDIA_TYPE_audio &&
+        udata->format.media_subtype == SPA_MEDIA_SUBTYPE_raw) {
+        spa_format_audio_raw_parse(param, &udata->format.info.raw);
+    } else {
+        pw_log_info("Compressed format detected: subtype=%u", udata->format.media_subtype);
+    }
 }
 static const struct pw_stream_events pw_pal_stream_events = {
     PW_VERSION_STREAM_EVENTS,
@@ -291,20 +301,29 @@ static int pw_pal_create_stream(struct pw_userdata *udata)
     spa_pod_builder_init(&b, buffer, sizeof(buffer));
     if (udata->isplayback) {
         udata->stream = pw_stream_new(udata->core, "example sink", udata->stream_props);
-        params[n_params++] = spa_pod_builder_add_object(&b,
-                        SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
-                        SPA_PARAM_BUFFERS_buffers, SPA_POD_Int(4),
-                        SPA_PARAM_BUFFERS_blocks,  0,
-                        SPA_PARAM_BUFFERS_size,    SPA_POD_Int(1024),
-                        SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(16));
+        if (udata->is_offload) {
+            params[n_params++] = spa_pod_builder_add_object(&b,
+                            SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
+                            SPA_PARAM_BUFFERS_buffers, SPA_POD_Int(udata->sink_buf_count),
+                            SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(0),
+                            SPA_PARAM_BUFFERS_size,    SPA_POD_Int(udata->sink_buf_size),
+                            SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(udata->frame_size));
+        } else {
+            params[n_params++] = spa_pod_builder_add_object(&b,
+                            SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
+                            SPA_PARAM_BUFFERS_buffers, SPA_POD_Int(udata->sink_buf_count),
+                            SPA_PARAM_BUFFERS_blocks,  0,
+                            SPA_PARAM_BUFFERS_size,    SPA_POD_Int(udata->sink_buf_size),
+                            SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(udata->frame_size));
+        }
     } else {
         udata->stream = pw_stream_new(udata->core, "example source", udata->stream_props);
         params[n_params++] = spa_pod_builder_add_object(&b,
                         SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
-                        SPA_PARAM_BUFFERS_buffers, SPA_POD_Int(8),
+                        SPA_PARAM_BUFFERS_buffers, SPA_POD_Int(udata->source_buf_count),
                         SPA_PARAM_BUFFERS_blocks,  0,
-                        SPA_PARAM_BUFFERS_size,    SPA_POD_Int(512),
-                        SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(16));
+                        SPA_PARAM_BUFFERS_size,    SPA_POD_Int(udata->source_buf_size),
+                        SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(udata->frame_size));
     }
 
     if (udata->stream == NULL)
@@ -314,33 +333,32 @@ static int pw_pal_create_stream(struct pw_userdata *udata)
             &udata->stream_listener,
             &pw_pal_stream_events, udata);
 
-    params[n_params++] = spa_format_audio_raw_build(&b,
-            SPA_PARAM_EnumFormat, &udata->info);
-
-    if (udata->isplayback) {
-        if ((res = pw_stream_connect(udata->stream,
-                PW_DIRECTION_INPUT,
-                PW_ID_ANY,
-                PW_STREAM_FLAG_AUTOCONNECT |
-                PW_STREAM_FLAG_NO_CONVERT  |
-                PW_STREAM_FLAG_MAP_BUFFERS |
-                PW_STREAM_FLAG_RT_PROCESS,
-                params, n_params)) < 0)
-            return res;
-    }
-    else {
-        if ((res = pw_stream_connect(udata->stream,
-                PW_DIRECTION_OUTPUT,
-                PW_ID_ANY,
-                PW_STREAM_FLAG_AUTOCONNECT |
-                PW_STREAM_FLAG_NO_CONVERT  |
-                PW_STREAM_FLAG_MAP_BUFFERS |
-                PW_STREAM_FLAG_RT_PROCESS,
-                params, n_params)) < 0)
-            return res;
+    if (udata->is_offload) {
+        params[n_params++] =  spa_pod_builder_add_object(&b,
+                        SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+                        SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_audio),
+                        SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_mp3),
+                        SPA_FORMAT_AUDIO_format, SPA_POD_Id(SPA_AUDIO_FORMAT_ENCODED),
+                        SPA_FORMAT_AUDIO_rate, SPA_POD_Int(44100),
+                        SPA_FORMAT_AUDIO_channels, SPA_POD_Int(2));
+    } else {
+        params[n_params++] = spa_format_audio_raw_build(&b,
+                        SPA_PARAM_EnumFormat, &udata->info);
     }
 
-    return 0;
+    res = pw_stream_connect(udata->stream,
+              udata->isplayback ? PW_DIRECTION_INPUT : PW_DIRECTION_OUTPUT,
+              PW_ID_ANY,
+              PW_STREAM_FLAG_AUTOCONNECT |
+              PW_STREAM_FLAG_NO_CONVERT |
+              PW_STREAM_FLAG_MAP_BUFFERS |
+              PW_STREAM_FLAG_RT_PROCESS,
+              params, n_params);
+
+    if (udata->is_offload)
+        pw_stream_set_active(udata->stream, true);
+
+   return 0;
 }
 
 static void pw_pal_core_error(void *data, uint32_t id, int seq, int res, const char *message)
@@ -499,6 +517,73 @@ static void pw_pal_set_props(struct pw_userdata *udata, struct pw_properties *pr
     }
 }
 
+static size_t pw_stream_get_buffer_size(struct pw_userdata *udata, struct pal_media_config spec, pal_stream_type_t type)
+{
+        uint32_t buffer_duration = PW_DEFAULT_BUFFER_DURATION_MS;
+        size_t length = 0, frames = 0;
+        switch (type) {
+        case PAL_STREAM_DEEP_BUFFER:
+            buffer_duration = PW_DEEP_BUFFER_BUFFER_DURATION_MS;
+            break;
+        case PAL_STREAM_LOW_LATENCY:
+            buffer_duration = PW_LOW_LATENCY_BUFFER_DURATION_MS;
+        default:
+            break;
+        }
+
+        frames = spec.sample_rate * buffer_duration;
+        length = ((frames * udata->frame_size) / 1000);
+
+        return (length/udata->frame_size) * udata->frame_size;
+}
+
+/* Choose buffer count per stream type with fixed defaults.
+ * Defaults:
+ *  - LL Playback: 6 a bit more headroom due to tighter periods
+ *  - DB Playback: 4
+ *  - Other Playback 4
+ *  - Capture/Source 2
+ */
+static uint32_t pw_stream_get_buffer_count(struct pw_userdata *udata,
+                                           const struct pal_media_config *spec,
+                                           pal_stream_type_t type,
+                                           bool is_playback)
+{
+    /* Fixed defaults */
+    const uint32_t LL_PLAYBACK_COUNT  = 6;
+    const uint32_t DB_PLAYBACK_COUNT  = 4;
+    const uint32_t DEF_PLAYBACK_COUNT = 4;
+    const uint32_t SRC_CAPTURE_COUNT  = 2;
+
+    uint32_t count;
+
+    if (is_playback) {
+        switch (type) {
+        case PAL_STREAM_LOW_LATENCY:
+            count = LL_PLAYBACK_COUNT;
+            break;
+        case PAL_STREAM_DEEP_BUFFER:
+            count = DB_PLAYBACK_COUNT;
+            break;
+        default:
+            count = DEF_PLAYBACK_COUNT;
+            break;
+        }
+    } else {
+        count = SRC_CAPTURE_COUNT;
+    }
+
+    /* Clamp to safe bounds */
+    if (count < 2) count = 2;
+    if (count > 64) count = 64;
+
+    pw_log_info("pw-pal-plugin: select buf_count=%u (is_playback=%d type=%d rate=%u ch=%u bw=%u)",
+                count, is_playback ? 1 : 0, (int)type,
+                is_playback ? spec->sample_rate : spec->sample_rate,
+                is_playback ? spec->ch_info.channels : spec->ch_info.channels,
+                               is_playback ? spec->bit_width : spec->bit_width);
+    return count;
+}
 static void pw_pal_fill_stream_info(struct pw_userdata *udata)
 {
     udata->stream_attributes = calloc(1, sizeof(struct pal_stream_attributes));
@@ -508,28 +593,35 @@ static void pw_pal_fill_stream_info(struct pw_userdata *udata)
     udata->stream_attributes->info.opt_stream_info.duration_us = -1;
     udata->stream_attributes->info.opt_stream_info.has_video = false;
     udata->stream_attributes->info.opt_stream_info.is_streaming = false;
-
     udata->stream_attributes->flags = 0;
     if (udata->isplayback) {
         udata->stream_attributes->direction = PAL_AUDIO_OUTPUT;
-        udata->stream_attributes->out_media_config.sample_rate = udata->info.rate;
         udata->stream_attributes->out_media_config.bit_width = 16;
-
-        switch (udata->stream_attributes->out_media_config.bit_width) {
-            case 32:
-                udata->stream_attributes->out_media_config.aud_fmt_id = PAL_AUDIO_FMT_PCM_S32_LE;
-                break;
-            case 24:
-                udata->stream_attributes->out_media_config.aud_fmt_id = PAL_AUDIO_FMT_PCM_S24_3LE;
-                break;
-            default:
-                udata->stream_attributes->out_media_config.aud_fmt_id = PAL_AUDIO_FMT_DEFAULT_PCM;
-                break;
-        }
-
-        udata->stream_attributes->out_media_config.ch_info.channels = 2;
         udata->stream_attributes->out_media_config.ch_info.ch_map[0] = PAL_CHMAP_CHANNEL_FL;
         udata->stream_attributes->out_media_config.ch_info.ch_map[1] = PAL_CHMAP_CHANNEL_FR;
+        udata->sink_buf_count = pw_stream_get_buffer_count(udata,&udata->stream_attributes->out_media_config,udata->stream_type,true);
+        if(!(udata->is_offload)) {
+            udata->stream_attributes->out_media_config.sample_rate = udata->info.rate;
+            switch (udata->stream_attributes->out_media_config.bit_width) {
+                case 32:
+                    udata->stream_attributes->out_media_config.aud_fmt_id = PAL_AUDIO_FMT_PCM_S32_LE;
+                    break;
+                case 24:
+                    udata->stream_attributes->out_media_config.aud_fmt_id = PAL_AUDIO_FMT_PCM_S24_3LE;
+                    break;
+                default:
+                    udata->stream_attributes->out_media_config.aud_fmt_id = PAL_AUDIO_FMT_DEFAULT_PCM;
+                    break;
+            }
+            udata->stream_attributes->out_media_config.ch_info.channels = udata->info.channels;
+            udata->sink_buf_size = pw_stream_get_buffer_size(udata, udata->stream_attributes->out_media_config, udata->stream_type);
+        } else {
+            udata->stream_attributes->flags  = PAL_STREAM_FLAG_NON_BLOCKING_MASK; /* required in PAL as this a non-blocking call*/
+            udata->stream_attributes->out_media_config.sample_rate = 44100 ;
+            udata->stream_attributes->out_media_config.ch_info.channels = 2;
+            udata->stream_attributes->out_media_config.aud_fmt_id = PAL_AUDIO_FMT_DEFAULT_COMPRESSED;
+            udata->sink_buf_size = 16484;
+        }
     } else {
         udata->stream_attributes->direction = PAL_AUDIO_INPUT;
         udata->stream_attributes->in_media_config.sample_rate = udata->info.rate;
@@ -547,9 +639,11 @@ static void pw_pal_fill_stream_info(struct pw_userdata *udata)
                 break;
         }
 
-        udata->stream_attributes->in_media_config.ch_info.channels = 2;
+        udata->stream_attributes->in_media_config.ch_info.channels = udata->info.channels;
         udata->stream_attributes->in_media_config.ch_info.ch_map[0] = PAL_CHMAP_CHANNEL_FL;
         udata->stream_attributes->in_media_config.ch_info.ch_map[1] = PAL_CHMAP_CHANNEL_FR;
+        udata->source_buf_size = 4096;
+        udata->source_buf_count = pw_stream_get_buffer_count(udata,&udata->stream_attributes->in_media_config,udata->stream_type,false);
     }
 
     udata->pal_device = calloc(1, sizeof(struct pal_device));
@@ -564,17 +658,62 @@ static void pw_pal_fill_stream_info(struct pw_userdata *udata)
     udata->pal_device->config.ch_info.ch_map[1] = PAL_CHMAP_CHANNEL_FR;
 }
 
+static inline bool pw_stream_is_running(struct pw_userdata *udata)
+{
+    if (udata == NULL || udata->stream == NULL)
+        return false;
+
+    const char *err = NULL;
+    enum pw_stream_state st = pw_stream_get_state(udata->stream, &err);
+
+    if (st == PW_STREAM_STATE_ERROR) {
+            pw_log_error("%s: stream is in ERROR state%s%s",
+                        __func__, err ? ": " : "", err ? err : "");
+            return false;
+        }
+
+    return st == PW_STREAM_STATE_STREAMING;
+}
+
 static int handle_device_connection(struct pw_userdata *udata, bool state)
 {
     int ret = 0;
-    pal_param_device_connection_t *device_connection = (pal_param_device_connection_t *)
-        calloc(1, sizeof(pal_param_device_connection_t));
-    device_connection->connection_state = state;
-    device_connection->id = udata->pal_device_id;
-    ret = pal_set_param (PAL_PARAM_ID_DEVICE_CONNECTION, device_connection,
-            sizeof(pal_param_device_connection_t));
-    free(device_connection);
-    return ret;
+    struct pal_device dev;
+    if (!udata) return -EINVAL;
+
+    pw_log_info("%s: processing device connection for jack '%s'", __func__, udata->jack_name);
+
+    if (strstr(udata->jack_name, "DP")) {
+        pal_param_device_connection_t *device_connection = (pal_param_device_connection_t *)
+            calloc(1, sizeof(pal_param_device_connection_t));
+        device_connection->connection_state = state;
+        device_connection->id = udata->pal_device_id;
+        ret = pal_set_param (PAL_PARAM_ID_DEVICE_CONNECTION, device_connection,
+                sizeof(pal_param_device_connection_t));
+        free(device_connection);
+        return ret;
+    }
+    else if (strstr(udata->jack_name, "Headset")) {
+
+        if (!pw_stream_is_running(udata) || !udata->stream_handle) {
+            pw_log_error("%s: stream not streaming; skip headset routing", __func__);
+            return 0;
+        }
+
+        const pal_device_id_t target = udata->isplayback
+            ? (state ? PAL_DEVICE_OUT_WIRED_HEADSET : PAL_DEVICE_OUT_SPEAKER)
+            : (state ? PAL_DEVICE_IN_WIRED_HEADSET  : PAL_DEVICE_IN_SPEAKER_MIC);
+
+        memset(&dev, 0, sizeof(dev));
+        dev.id = target;
+
+        ret = pal_stream_set_device(udata->stream_handle, 1, &dev);
+        if (ret) {
+            pw_log_error("%s: pal_stream_set_device(%d) failed: %d", __func__, target, ret);
+            return ret;
+        }
+        return 0;
+    }
 }
 
 
@@ -605,28 +744,40 @@ static void on_jack_event(void *userdata, int fd, uint32_t mask)
 {
     struct pw_userdata *udata = userdata;
     char name[256] = {0,};
+    struct input_event ev;
+    bool connected;
+    int rc;
+
     ioctl(fd, EVIOCGNAME(sizeof(name)), name);
     if (!strstr(name, udata->jack_name))
         return;
 
     if (mask & (SPA_IO_ERR | SPA_IO_HUP)) {
         pw_log_error("error or hang-up on the hdmi/dp fd");
-        pw_main_loop_quit(pw_context_get_main_loop(udata->context));
+        pw_loop_destroy_source(pw_context_get_main_loop(udata->context), udata->jack_src);
+        udata->jack_src = NULL;
+
+        if (udata->jack_fd >= 0) {
+            close(udata->jack_fd);
+            udata->jack_fd = -1;
+        }
         return;
     }
 
-    struct input_event ev;
     ssize_t ret = read(fd, &ev, sizeof(ev));
 
     if (ret == sizeof(ev)) {
-        if (ev.type == EV_SW) {
-            if (ev.code == SW_LINEOUT_INSERT) {
-                const char *state = ev.value ? "Connected" : "Disconnected";
-                pw_log_info("%s: %s", udata->jack_name, state);
-                if(handle_device_connection(udata, ev.value ? true : false))
-                    pw_log_error("Failed to handle device connection");
-            }
+        if (ev.type != EV_SW)
+            return;
+
+        if (ev.code == SW_LINEOUT_INSERT || ev.code == SW_HEADPHONE_INSERT) {
+            const char *state = ev.value ? "Connected" : "Disconnected";
+            pw_log_info("Jack (%s): %s", udata->jack_name, state);
+
+            if (handle_device_connection(udata, ev.value ? true : false))
+                pw_log_error("Failed to handle %s device connection",udata->jack_name);
         }
+
     } else if (ret < 0) {
         pw_log_error("Error reading event: %s", strerror(errno));
     } else {
@@ -696,8 +847,14 @@ static int jack_register(struct pw_userdata *udata)
         goto exit;
     }
 
-    pw_loop_add_io(pw_context_get_main_loop(udata->context), udata->jack_fd,
-        SPA_IO_IN | SPA_IO_ERR | SPA_IO_HUP, true, on_jack_event, udata);
+    udata->jack_src = pw_loop_add_io(pw_context_get_main_loop(udata->context), udata->jack_fd,
+            SPA_IO_IN | SPA_IO_ERR | SPA_IO_HUP, true, on_jack_event, udata);
+
+    if (udata->jack_src == NULL) {
+        pw_log_error("pw_loop_add_io failed for jack_fd=%d", udata->jack_fd);
+        ret = -EIO;
+    }
+
 exit:
     return ret;
 }
@@ -707,6 +864,7 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 {
     struct pw_context *context = pw_impl_module_get_context(module);
     struct pw_properties *props = NULL;
+    const char *offload = NULL;
     uint32_t id = pw_global_get_id(pw_impl_module_get_global(module));
     uint32_t pid = getpid();
     struct pw_userdata *udata;
@@ -804,6 +962,9 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
     if ((str = pw_properties_get(props, "stream.props")) != NULL)
         pw_properties_update_string(udata->stream_props, str, strlen(str));
 
+    offload = pw_properties_get(udata->stream_props, "compress.offload");
+    udata->is_offload = offload && strcmp(offload, "true") == 0;
+
     if ((str = pw_properties_get(props, "jack-name")) != NULL)
         snprintf(udata->jack_name, sizeof(udata->jack_name), "%s", str);
 
@@ -818,14 +979,20 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
     pw_pal_set_props(udata, props, PW_KEY_MEDIA_CLASS);
 
     pw_pal_fetch_audio_info(udata->stream_props, &udata->info);
-
-    udata->frame_size = pw_pal_get_frame_size(&udata->info);
-    if (udata->frame_size == 0) {
-        res = -EINVAL;
-        pw_log_error( "can't parse audio format");
-        goto error;
+    if (!udata->is_offload) {
+        udata->frame_size = pw_pal_get_frame_size(&udata->info);
+        if (udata->frame_size == 0) {
+            res = -EINVAL;
+            pw_log_error( "can't parse audio format");
+            goto error;
+        }
+    } else {
+        udata->stream_type = PAL_STREAM_COMPRESSED;
+        udata->frame_size = 16;
+        pw_properties_set(udata->stream_props, PW_KEY_MEDIA_CLASS, "Audio/Sink");
+        pw_properties_set(udata->stream_props, PW_KEY_AUDIO_FORMAT, "encoded");
+        pw_properties_set(udata->stream_props, "audio.coding.format", "mp3");
     }
-
     udata->core = pw_context_get_object(udata->context, PW_TYPE_INTERFACE_Core);
     if (udata->core == NULL) {
         str = pw_properties_get(props, PW_KEY_REMOTE_NAME);
